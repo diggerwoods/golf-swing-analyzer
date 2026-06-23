@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Golf Swing Analyzer</title>
+    <style>
+        * { margin: 0; padding: 0; box-sizing: border-box; }
+        body { background: #0a0a0a; color: #fff; font-family: -apple-system, sans-serif; overflow: hidden; height: 100vh; touch-action: none; }
+        .container { position: relative; width: 100%; height: 100vh; display: flex; flex-direction: column; }
+        .video-wrap { position: relative; flex: 1; overflow: hidden; background: #000; }
+        video { width: 100%; height: 100%; object-fit: cover; }
+        canvas { position: absolute; top: 0; left: 0; width: 100%; height: 100%; }
+        .metrics { position: absolute; top: 10px; left: 10px; background: rgba(0,0,0,0.75); border-radius: 8px; padding: 10px 14px; font-size: 0.75rem; line-height: 1.8; backdrop-filter: blur(4px); border: 1px solid rgba(78,205,196,0.3); }
+        .metrics .label { color: #8899a6; }
+        .metrics .val { color: #4ecdc4; font-weight: 700; font-size: 0.85rem; }
+        .metrics .warn { color: #e6a817; }
+        .metrics .good { color: #2ecc71; }
+        .view-badge { position: absolute; top: 10px; right: 10px; background: rgba(230,168,23,0.9); color: #000; padding: 4px 10px; border-radius: 4px; font-size: 0.7rem; font-weight: 700; }
+        .controls { display: flex; gap: 8px; padding: 10px 12px; background: #111; justify-content: center; align-items: center; flex-wrap: wrap; }
+        .controls button { background: #1a1a2e; border: 1px solid #333; color: #fff; padding: 10px 18px; border-radius: 8px; font-size: 0.8rem; font-weight: 600; cursor: pointer; transition: all 0.2s; }
+        .controls button.active { background: #c0392b; border-color: #c0392b; }
+        .controls button.ready { background: #27ae60; border-color: #27ae60; }
+        .controls button:active { transform: scale(0.95); }
+        .status { position: absolute; bottom: 70px; left: 50%; transform: translateX(-50%); background: rgba(0,0,0,0.85); padding: 8px 16px; border-radius: 20px; font-size: 0.75rem; color: #4ecdc4; white-space: nowrap; }
+        .analysis-panel { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: rgba(0,0,0,0.95); z-index: 100; display: none; overflow-y: auto; padding: 20px; }
+        .analysis-panel.show { display: block; }
+        .analysis-panel h2 { color: #e6a817; margin-bottom: 16px; font-size: 1.2rem; }
+        .analysis-panel h3 { color: #4ecdc4; margin: 16px 0 8px; font-size: 0.95rem; }
+        .analysis-panel p { font-size: 0.85rem; color: #ccc; line-height: 1.6; margin-bottom: 10px; }
+        .analysis-panel .close-btn { position: fixed; top: 15px; right: 15px; background: #333; border: none; color: #fff; width: 36px; height: 36px; border-radius: 50%; font-size: 1.2rem; cursor: pointer; z-index: 101; }
+        .analysis-panel .metric-row { display: flex; justify-content: space-between; padding: 8px 0; border-bottom: 1px solid #222; }
+        .analysis-panel .metric-label { color: #8899a6; }
+        .analysis-panel .metric-val { font-weight: 700; }
+        .loading-overlay { position: absolute; top: 0; left: 0; right: 0; bottom: 0; background: #0a0a0a; display: flex; flex-direction: column; align-items: center; justify-content: center; z-index: 200; }
+        .loading-overlay h2 { color: #e6a817; margin-bottom: 10px; }
+        .loading-overlay p { color: #666; font-size: 0.85rem; }
+    </style>
+</head>
+<body>
+<div class="container">
+    <div class="loading-overlay" id="loading">
+        <h2>Loading Pose Model...</h2>
+        <p>First load may take a few seconds</p>
+    </div>
+    <div class="video-wrap">
+        <video id="video" autoplay playsinline muted></video>
+        <canvas id="canvas"></canvas>
+        <div class="metrics" id="metrics">
+            <div><span class="label">Lead Arm: </span><span class="val" id="m-arm">--</span></div>
+            <div><span class="label">Spine Tilt: </span><span class="val" id="m-spine">--</span></div>
+            <div><span class="label">Trail Knee: </span><span class="val" id="m-knee">--</span></div>
+            <div><span class="label">FPS: </span><span class="val" id="m-fps">--</span></div>
+        </div>
+        <div class="view-badge" id="view-badge">DETECTING...</div>
+        <div class="status" id="status">Starting camera...</div>
+    </div>
+    <div class="controls">
+        <button id="btn-flip" onclick="flipCamera()">Flip</button>
+        <button id="btn-record" onclick="toggleRecord()">Record</button>
+        <button id="btn-analyze" onclick="showAnalysis()">Analysis</button>
+    </div>
+    <div class="analysis-panel" id="analysis-panel">
+        <button class="close-btn" onclick="hideAnalysis()">x</button>
+        <div id="analysis-content"></div>
+    </div>
+</div>
+
+<script type="module">
+import { PoseLandmarker, FilesetResolver, DrawingUtils } from 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/vision_bundle.mjs';
+
+let poseLandmarker;
+let video, canvas, ctx;
+let facingMode = 'environment';
+let isRecording = false;
+let recordedMetrics = [];
+let lastFrameTime = 0;
+let fps = 0;
+let animFrameId;
+
+const LANDMARKS = {
+    nose: 0, left_shoulder: 11, right_shoulder: 12,
+    left_elbow: 13, right_elbow: 14, left_wrist: 15, right_wrist: 16,
+    left_hip: 23, right_hip: 24, left_knee: 25, right_knee: 26,
+    left_ankle: 27, right_ankle: 28
+};
+
+const CONNECTIONS = [
+    [11,13],[13,15],[12,14],[14,16],[11,12],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]
+];
+
+async function init() {
+    video = document.getElementById('video');
+    canvas = document.getElementById('canvas');
+    ctx = canvas.getContext('2d');
+
+    // Load MediaPipe
+    const filesetResolver = await FilesetResolver.forVisionTasks('https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14/wasm');
+    poseLandmarker = await PoseLandmarker.createFromOptions(filesetResolver, {
+        baseOptions: { modelAssetPath: 'https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/latest/pose_landmarker_lite.task', delegate: 'GPU' },
+        runningMode: 'VIDEO',
+        numPoses: 1
+    });
+
+    document.getElementById('loading').style.display = 'none';
+    await startCamera();
+    detectFrame();
+}
+
+async function startCamera() {
+    try {
+        const stream = await navigator.mediaDevices.getUserMedia({
+            video: { facingMode: facingMode, width: { ideal: 1280 }, height: { ideal: 720 } },
+            audio: false
+        });
+        video.srcObject = stream;
+        await video.play();
+        document.getElementById('status').textContent = 'Pose detection active';
+    } catch(e) {
+        document.getElementById('status').textContent = 'Camera error: ' + e.message;
+    }
+}
+
+window.flipCamera = async function() {
+    facingMode = facingMode === 'environment' ? 'user' : 'environment';
+    const tracks = video.srcObject?.getTracks();
+    if (tracks) tracks.forEach(t => t.stop());
+    await startCamera();
+};
+
+function calculateAngle(a, b, c) {
+    const ba = [a[0]-b[0], a[1]-b[1]];
+    const bc = [c[0]-b[0], c[1]-b[1]];
+    const dot = ba[0]*bc[0] + ba[1]*bc[1];
+    const magBA = Math.sqrt(ba[0]*ba[0]+ba[1]*ba[1]);
+    const magBC = Math.sqrt(bc[0]*bc[0]+bc[1]*bc[1]);
+    const cos = dot / (magBA * magBC + 0.0001);
+    return Math.acos(Math.min(Math.max(cos, -1), 1)) * 180 / Math.PI;
+}
+
+function getLM(landmarks, idx) { return [landmarks[idx].x, landmarks[idx].y]; }
+
+function detectCameraAngle(landmarks) {
+    const ls = getLM(landmarks, LANDMARKS.left_shoulder);
+    const rs = getLM(landmarks, LANDMARKS.right_shoulder);
+    return Math.abs(ls[0] - rs[0]) > 0.08 ? 'face_on' : 'down_the_line';
+}
+
+function analyzeFrame(landmarks) {
+    const ls = getLM(landmarks, LANDMARKS.left_shoulder);
+    const le = getLM(landmarks, LANDMARKS.left_elbow);
+    const lw = getLM(landmarks, LANDMARKS.left_wrist);
+    const rs = getLM(landmarks, LANDMARKS.right_shoulder);
+    const lh = getLM(landmarks, LANDMARKS.left_hip);
+    const rh = getLM(landmarks, LANDMARKS.right_hip);
+    const rk = getLM(landmarks, LANDMARKS.right_knee);
+    const ra = getLM(landmarks, LANDMARKS.right_ankle);
+    const nose = getLM(landmarks, LANDMARKS.nose);
+
+    const leadArm = calculateAngle(ls, le, lw);
+    const trailKnee = calculateAngle(getLM(landmarks, LANDMARKS.right_hip), rk, ra);
+
+    const sc = [(ls[0]+rs[0])/2, (ls[1]+rs[1])/2];
+    const hc = [(lh[0]+rh[0])/2, (lh[1]+rh[1])/2];
+    const spineTilt = Math.atan2(sc[0]-hc[0], -(sc[1]-hc[1])) * 180 / Math.PI;
+
+    const cameraAngle = detectCameraAngle(landmarks);
+    const headDrift = (nose[0] - hc[0]) * 100;
+
+    return { leadArm, trailKnee, spineTilt, cameraAngle, headDrift, wristY: lw[1] };
+}
+
+function drawPose(landmarks) {
+    const w = canvas.width;
+    const h = canvas.height;
+
+    // Draw connections
+    ctx.strokeStyle = '#4ecdc4';
+    ctx.lineWidth = 3;
+    for (const [a, b] of CONNECTIONS) {
+        const pa = landmarks[a], pb = landmarks[b];
+        ctx.beginPath();
+        ctx.moveTo(pa.x * w, pa.y * h);
+        ctx.lineTo(pb.x * w, pb.y * h);
+        ctx.stroke();
+    }
+
+    // Draw joints
+    for (let i = 0; i < landmarks.length; i++) {
+        const lm = landmarks[i];
+        ctx.beginPath();
+        ctx.arc(lm.x * w, lm.y * h, 4, 0, 2 * Math.PI);
+        ctx.fillStyle = (i >= 11 && i <= 28) ? '#e6a817' : '#666';
+        ctx.fill();
+    }
+}
+
+function detectFrame() {
+    if (!video.videoWidth) { animFrameId = requestAnimationFrame(detectFrame); return; }
+
+    canvas.width = video.videoWidth;
+    canvas.height = video.videoHeight;
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+    const now = performance.now();
+    fps = Math.round(1000 / (now - lastFrameTime));
+    lastFrameTime = now;
+
+    const result = poseLandmarker.detectForVideo(video, now);
+
+    if (result.landmarks && result.landmarks.length > 0) {
+        const landmarks = result.landmarks[0];
+        drawPose(landmarks);
+
+        const metrics = analyzeFrame(landmarks);
+
+        // Update UI
+        document.getElementById('m-arm').textContent = metrics.leadArm.toFixed(0) + '\u00B0';
+        document.getElementById('m-spine').textContent = metrics.spineTilt.toFixed(0) + '\u00B0';
+        document.getElementById('m-knee').textContent = metrics.trailKnee.toFixed(0) + '\u00B0';
+        document.getElementById('m-fps').textContent = fps;
+        document.getElementById('view-badge').textContent = metrics.cameraAngle === 'face_on' ? 'FACE-ON' : 'DOWN THE LINE';
+
+        // Color code lead arm
+        const armEl = document.getElementById('m-arm');
+        armEl.className = metrics.leadArm > 160 ? 'val good' : metrics.leadArm > 140 ? 'val' : 'val warn';
+
+        if (isRecording) recordedMetrics.push(metrics);
+    }
+
+    animFrameId = requestAnimationFrame(detectFrame);
+}
+
+window.toggleRecord = function() {
+    isRecording = !isRecording;
+    const btn = document.getElementById('btn-record');
+    if (isRecording) {
+        recordedMetrics = [];
+        btn.textContent = 'Stop';
+        btn.classList.add('active');
+        document.getElementById('status').textContent = 'Recording swing...';
+    } else {
+        btn.textContent = 'Record';
+        btn.classList.remove('active');
+        btn.classList.add('ready');
+        document.getElementById('status').textContent = `Captured ${recordedMetrics.length} frames. Tap Analysis.`;
+    }
+};
+
+window.showAnalysis = function() {
+    if (recordedMetrics.length < 5) {
+        document.getElementById('status').textContent = 'Record a swing first (tap Record, swing, tap Stop)';
+        return;
+    }
+
+    const panel = document.getElementById('analysis-panel');
+    const content = document.getElementById('analysis-content');
+
+    const arms = recordedMetrics.map(m => m.leadArm);
+    const spines = recordedMetrics.map(m => m.spineTilt);
+    const knees = recordedMetrics.map(m => m.trailKnee);
+    const wrists = recordedMetrics.map(m => m.wristY);
+
+    const topFrame = wrists.indexOf(Math.min(...wrists));
+    const topMetrics = recordedMetrics[topFrame] || recordedMetrics[0];
+
+    let suggestions = [];
+
+    if (topMetrics.leadArm < 155) {
+        suggestions.push(`<p><strong>Lead arm is bending</strong> at the top (${topMetrics.leadArm.toFixed(0)} degrees). Focus on keeping the left arm straighter for more consistent contact.</p>`);
+    } else {
+        suggestions.push(`<p class="good"><strong>Good lead arm extension</strong> at the top (${topMetrics.leadArm.toFixed(0)} degrees).</p>`);
+    }
+
+    if (Math.abs(topMetrics.spineTilt) > 20) {
+        suggestions.push(`<p><strong>Significant spine tilt</strong> (${topMetrics.spineTilt.toFixed(0)} degrees). Focus on rotating around a steady spine angle.</p>`);
+    }
+
+    if (topMetrics.trailKnee > 175) {
+        suggestions.push(`<p><strong>Trail knee straightening</strong> in the backswing. Maintain flex to preserve your power base.</p>`);
+    } else {
+        suggestions.push(`<p class="good"><strong>Good trail knee flex</strong> maintained (${topMetrics.trailKnee.toFixed(0)} degrees).</p>`);
+    }
+
+    const spineVariance = Math.max(...spines) - Math.min(...spines);
+    if (spineVariance > 15) {
+        suggestions.push(`<p><strong>Spine angle changing</strong> through the swing (${spineVariance.toFixed(0)} degree variance). Work on maintaining posture through impact.</p>`);
+    }
+
+    content.innerHTML = `
+        <h2>Swing Analysis</h2>
+        <p style="color:#888;margin-bottom:16px;">${recordedMetrics.length} frames captured - ${recordedMetrics[0]?.cameraAngle === 'face_on' ? 'Face-On' : 'Down the Line'} view</p>
+        <h3>Key Metrics at Top of Backswing</h3>
+        <div class="metric-row"><span class="metric-label">Lead Arm Angle</span><span class="metric-val" style="color:${topMetrics.leadArm>155?'#2ecc71':'#e6a817'}">${topMetrics.leadArm.toFixed(0)}\u00B0</span></div>
+        <div class="metric-row"><span class="metric-label">Spine Tilt</span><span class="metric-val">${topMetrics.spineTilt.toFixed(0)}\u00B0</span></div>
+        <div class="metric-row"><span class="metric-label">Trail Knee</span><span class="metric-val">${topMetrics.trailKnee.toFixed(0)}\u00B0</span></div>
+        <div class="metric-row"><span class="metric-label">Spine Variance</span><span class="metric-val" style="color:${spineVariance<15?'#2ecc71':'#e6a817'}">${spineVariance.toFixed(0)}\u00B0</span></div>
+        <h3>Suggestions</h3>
+        ${suggestions.join('')}
+        <p style="color:#666;margin-top:20px;font-size:0.75rem;">These are position-based estimates. Work with a coach for comprehensive swing analysis.</p>
+    `;
+
+    panel.classList.add('show');
+};
+
+window.hideAnalysis = function() {
+    document.getElementById('analysis-panel').classList.remove('show');
+};
+
+init();
+</script>
+</body>
+</html>
